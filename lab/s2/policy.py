@@ -50,15 +50,35 @@ def policy_cpu(obs: Obs, mem: dict) -> int:
 
 
 def policy_queue(obs: Obs, mem: dict) -> int:
-    """TODO (section 2, stage 6): scale on the work that is waiting, not on CPU.
+    """Size for the arrival rate and the backlog expected after cold start."""
+    current = obs.ready + obs.starting
+    prev_t, prev_waiting, prev_ready = mem.get(
+        "previous", (obs.t - DECIDE_EVERY, 0, obs.ready)
+    )
+    mem["previous"] = (obs.t, obs.waiting, obs.ready)
 
-    Things a good answer thinks about (no formula given on purpose):
-      * how much work one worker clears per decision interval
-      * workers that are still starting will help soon, but not now
-      * a burst that lasts less than one cold start
-      * scaling down too eagerly, then paying the cold start again
-    """
-    raise NotImplementedError("TODO: section 2, stage 6")
+    if obs.waiting == 0:
+        idle_since = mem.setdefault("idle_since", obs.t)
+        cooldown = max(2 * DECIDE_EVERY, obs.cold_s)
+        if obs.t - idle_since >= cooldown:
+            return max(MIN_WORKERS, current - max(1, current // 4))
+        return max(MIN_WORKERS, current)
+
+    mem.pop("idle_since", None)
+    elapsed = max(1, obs.t - prev_t)
+    queue_growth = (obs.waiting - prev_waiting) / elapsed
+    # Use the smaller ready count when readiness changed between observations.
+    service_rate = min(prev_ready, obs.ready) * obs.capacity
+    arrival_rate = max(0, service_rate + queue_growth)
+
+    # Readiness times are unknown, so credit starting workers for half of the forecast window.
+    forecast_capacity = (obs.ready + 0.5 * obs.starting) * obs.capacity
+    backlog_at_ready = max(0, obs.waiting + (arrival_rate - forecast_capacity) * obs.cold_s)
+    drain_window = max(DECIDE_EVERY, obs.cold_s)
+    steady_workers = arrival_rate / (0.85 * obs.capacity)
+    drain_workers = backlog_at_ready / (drain_window * obs.capacity)
+    desired = math.ceil(steady_workers + drain_workers)
+    return min(MAX_WORKERS, max(MIN_WORKERS, current, desired))
 
 
 POLICIES = {"cpu": policy_cpu, "queue": policy_queue}
